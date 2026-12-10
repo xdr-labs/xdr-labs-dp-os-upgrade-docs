@@ -60,6 +60,111 @@ Ubuntu 16.04 DP에서 `aella_cli`에 진입하여 DP 서비스를 Pause합니다
 
 Pause 작업이 완료될 때까지 기다린 후 첫 OS Hop을 시작합니다.
 
+## 첫 OS Hop 전 — Proxy 및 터미널 준비
+
+### HTTP Proxy 설정 (필요한 환경만)
+
+DP에서 Mirror Server에 직접 접속할 수 있다면 Proxy 설정은 건너뜁니다. 승인된 네트워크 경로에서 HTTP Proxy가 필요한 경우 **모든 대상 DP 노드**(AIO, DL/DA Master 및 Worker)에 첫 Client 실행 전에 설정합니다. 로그인 Shell의 Proxy만 설정하면 systemd 백그라운드 업그레이드 Runner에는 전달되지 않을 수 있습니다.
+
+아래 IP는 예시입니다. `192.0.2.10:9090`은 현장의 승인된 Proxy 주소로, `192.0.2.20`은 실제 Mirror Server 주소로 변경합니다. 기존 환경 설정 및 필요한 내부 통신 예외는 유지합니다. Mirror Server에 Proxy를 통해 접속해야 한다면 해당 서버를 `no_proxy`에 넣지 않습니다.
+
+root Bash Shell에서 다음 파일을 편집합니다.
+
+```bash
+vi /etc/environment
+```
+
+기존 항목을 중복 추가하지 않고 다음 내용을 설정합니다.
+
+```ini
+http_proxy="http://192.0.2.10:9090"
+https_proxy="http://192.0.2.10:9090"
+HTTP_PROXY="http://192.0.2.10:9090"
+HTTPS_PROXY="http://192.0.2.10:9090"
+no_proxy="localhost,127.0.0.1,::1"
+NO_PROXY="localhost,127.0.0.1,::1"
+```
+
+현재 Bash Shell에 즉시 적용하고 확인합니다.
+
+```bash
+set -a
+source /etc/environment
+set +a
+env | grep -i proxy
+```
+
+systemd 업그레이드 서비스 전용 Drop-in 설정 파일을 생성합니다.
+
+```bash
+mkdir -p /etc/systemd/system/stellar-offline-os-upgrade.service.d
+vi /etc/systemd/system/stellar-offline-os-upgrade.service.d/proxy.conf
+```
+
+```ini
+[Service]
+Environment="http_proxy=http://192.0.2.10:9090"
+Environment="https_proxy=http://192.0.2.10:9090"
+Environment="HTTP_PROXY=http://192.0.2.10:9090"
+Environment="HTTPS_PROXY=http://192.0.2.10:9090"
+Environment="no_proxy=localhost,127.0.0.1,::1"
+Environment="NO_PROXY=localhost,127.0.0.1,::1"
+```
+
+설정을 반영하고 저장된 파일을 확인합니다.
+
+```bash
+systemctl daemon-reload
+cat /etc/systemd/system/stellar-offline-os-upgrade.service.d/proxy.conf
+systemctl show stellar-offline-os-upgrade.service -p LoadState
+```
+
+최초 업그레이드 실행 전에는 서비스가 아직 생성되지 않아 `LoadState=not-found`가 정상일 수 있습니다. 임시 서비스를 별도로 만들거나 이를 설정 실패로 판단하지 않습니다. 실제 Mirror Server 파일을 다운로드하여 확인합니다(첫 Hop 예시이며 이후 Hop은 해당 Target 경로를 사용합니다).
+
+```bash
+curl -f --connect-timeout 5 --max-time 60 -o /dev/null http://192.0.2.20/hops/xenial-to-bionic/ubuntu/dists/bionic/main/binary-amd64/Packages.gz
+echo $?
+```
+
+종료 코드 0이 정상입니다. 업그레이드 Client가 서비스를 생성한 이후에는 별도 터미널에서 다음 명령으로 서비스 환경 설정을 확인합니다.
+
+```bash
+systemctl show stellar-offline-os-upgrade.service -p Environment | tr ' ' '\n' | grep -i proxy
+```
+
+Proxy 환경변수 6개가 출력되어야 합니다. 서비스 생성 전에는 이 명령의 출력이 없을 수 있으므로 사전 설정 검증 Gate로 사용하지 않습니다. 또한 출력된 설정은 서비스 환경 설정이며 실제 실행 중인 스크립트가 이를 사용한다는 증거는 아닙니다.
+
+Proxy는 DP 노드별로 최초 한 번 설정합니다. OS Hop마다 재설정할 필요는 없지만, 재부팅 후 두 설정 파일이 유지됐는지 확인하고 필요하면 Shell 환경을 다시 적용합니다. 다음 Client가 서비스를 생성한 후 서비스 환경도 확인하며 누락되었거나 잘못된 경우에만 재설정합니다. APT Sources 변경이나 전역 APT Proxy 설정은 기본 절차에 포함하지 않고, 다운로드 문제가 지속되면 유효 APT 설정을 확인합니다. `TARGET_POCKET_FETCH_RETRY`에서 `curl_rc=28`, HTTP code `000`이 발생하면 Repository Component가 비어 있다고 단정하지 말고 네트워크/Proxy를 먼저 확인합니다. `FAILED_PRE_DRO` 및 패키지 전환 전 Rollback 성공이 확인되면 현재 Client의 재시도 지침을 따릅니다. 최종 검증 후 유지보수용으로 추가한 Proxy 설정만 필요 여부와 현장 정책에 따라 정리합니다.
+
+### 권장 — tmux에서 업그레이드 명령 실행
+
+각 DP의 root Bash Shell에서 tmux 설치 여부와 기존 세션을 확인합니다.
+
+```bash
+command -v tmux
+tmux ls
+```
+
+기존 세션이 없다면 Menu 7에서 생성한 명령을 실행하기 전에 새로운 세션을 생성합니다.
+
+```bash
+tmux new -s upgrade
+```
+
+이미 세션이 있다면 새로 실행하지 말고 기존 세션에 접속합니다.
+
+```bash
+tmux attach -t upgrade
+```
+
+Proxy가 필요한 환경에서는 tmux 내부에서도 Proxy 환경변수를 확인하고 필요하면 다시 적용합니다. **Ctrl+B, D** 순서로 입력하면 세션을 분리(Detach)할 수 있으며 위 attach 명령으로 다시 접속합니다. 다른 세션에서 업그레이드를 중복 실행하지 않습니다. tmux가 없다면 승인된 콘솔/SSH를 사용하고 업그레이드 도중 tmux 설치를 위해 패키지를 변경하지 않습니다. PuTTY 사용 시 허용된 환경에서 Connection Keepalive를 30초로 설정하는 것도 권장합니다.
+
+tmux는 터미널 연결 단절에 대비하는 방법이며 **OS 재부팅 후에는 기존 tmux 세션이 유지되지 않습니다.** 각 OS 재부팅 후 재접속하고 필요하면 새로운 tmux 세션을 생성한 뒤 OS 버전과 직전 Hop 완료 여부를 확인하고 다음 생성 명령만 실행합니다. OS 업그레이드는 Client Handoff 이후 systemd에서 실행되므로 터미널 재접속은 모니터링을 위한 것이며 실행 중인 업그레이드를 다시 시작하지 않습니다.
+
+```bash
+tail -f /var/log/aella/offline_os_upgrade.log
+```
+
 ## Step 3 — Ubuntu 16.04 → 18.04 업그레이드
 
 **Menu 7에 표시된 Step 2 / Xenial-to-Bionic 명령**을 사용합니다. 생성된 Command Block 전체를 정확히 복사하여 실행하십시오.

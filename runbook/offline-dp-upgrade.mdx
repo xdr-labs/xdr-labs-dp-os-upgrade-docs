@@ -60,6 +60,111 @@ Example:
 
 Wait for the pause operation to complete before starting the first OS hop.
 
+## Before the first OS hop — Proxy and terminal preparation
+
+### HTTP Proxy (only when required)
+
+If the DP can reach the Mirror Server directly, skip this proxy configuration. If the approved network path requires an HTTP proxy, configure it on **every target DP** (AIO, DL/DA masters and workers) before running the first generated client command. A login-shell proxy alone is not sufficient for the systemd background upgrade runner.
+
+The addresses below are examples. Replace `192.0.2.10:9090` with your approved proxy and `192.0.2.20` with your actual Mirror Server. Keep the existing environment settings and any required internal bypass entries; do not add the Mirror Server to `no_proxy` if it must be reached through the proxy.
+
+From a root Bash shell, edit:
+
+```bash
+vi /etc/environment
+```
+
+Add or update these entries without duplicating existing keys:
+
+```ini
+http_proxy="http://192.0.2.10:9090"
+https_proxy="http://192.0.2.10:9090"
+HTTP_PROXY="http://192.0.2.10:9090"
+HTTPS_PROXY="http://192.0.2.10:9090"
+no_proxy="localhost,127.0.0.1,::1"
+NO_PROXY="localhost,127.0.0.1,::1"
+```
+
+Export the environment to the current Bash session:
+
+```bash
+set -a
+source /etc/environment
+set +a
+env | grep -i proxy
+```
+
+Create a service-specific systemd drop-in:
+
+```bash
+mkdir -p /etc/systemd/system/stellar-offline-os-upgrade.service.d
+vi /etc/systemd/system/stellar-offline-os-upgrade.service.d/proxy.conf
+```
+
+```ini
+[Service]
+Environment="http_proxy=http://192.0.2.10:9090"
+Environment="https_proxy=http://192.0.2.10:9090"
+Environment="HTTP_PROXY=http://192.0.2.10:9090"
+Environment="HTTPS_PROXY=http://192.0.2.10:9090"
+Environment="no_proxy=localhost,127.0.0.1,::1"
+Environment="NO_PROXY=localhost,127.0.0.1,::1"
+```
+
+Apply and verify the saved file:
+
+```bash
+systemctl daemon-reload
+cat /etc/systemd/system/stellar-offline-os-upgrade.service.d/proxy.conf
+systemctl show stellar-offline-os-upgrade.service -p LoadState
+```
+
+On a fresh DP, `LoadState=not-found` is expected until the upgrade client creates the service. Do not create a dummy service or treat this as a configuration failure. Verify the actual Mirror Server download (example for the first hop; use the matching target path for later hops):
+
+```bash
+curl -f --connect-timeout 5 --max-time 60 -o /dev/null http://192.0.2.20/hops/xenial-to-bionic/ubuntu/dists/bionic/main/binary-amd64/Packages.gz
+echo $?
+```
+
+Expect exit code 0. Once the client creates the service, use a second terminal to check the configured service environment:
+
+```bash
+systemctl show stellar-offline-os-upgrade.service -p Environment | tr ' ' '\n' | grep -i proxy
+```
+
+Expect all six proxy variables. Before service creation this command can return no output; it is not a pre-creation verification gate. The setting shown is the configured environment, not proof that the running script uses it.
+
+Configure once per DP, not once per OS hop. After each reboot, check both files are still present, reload/export the shell environment if needed, and verify the service environment when the next client creates it. Reapply only if missing or incorrect. Do not change APT sources or add global APT proxy overrides as a routine step; investigate effective APT settings if downloads still fail. If the log shows `TARGET_POCKET_FETCH_RETRY` with `curl_rc=28` and HTTP code `000`, investigate connectivity/proxy first rather than assuming the repository component is empty. If `FAILED_PRE_DRO` and successful pre-transition rollback are confirmed, follow the current client's retry guidance. Remove only the temporary proxy settings added for this maintenance when they are no longer required, after final validation and in accordance with site policy.
+
+### Recommended — run upgrade commands in tmux
+
+On each DP, use a root Bash shell and check whether tmux is available:
+
+```bash
+command -v tmux
+tmux ls
+```
+
+If the session does not already exist, create it before running the generated Menu 7 command:
+
+```bash
+tmux new -s upgrade
+```
+
+If it exists, attach to it instead:
+
+```bash
+tmux attach -t upgrade
+```
+
+If proxy is required, verify/export the environment inside tmux before starting the client. Detach with **Ctrl+B, then D**, and reconnect using the attach command. Do not launch a second upgrade in another session. If tmux is unavailable, use the approved console/SSH method; do not install packages mid-upgrade merely to add tmux. For PuTTY, a 30-second connection keepalive is also recommended where permitted.
+
+tmux helps with terminal disconnections, but it does **not** survive an OS reboot. After each OS reboot, reconnect, create a new tmux session if needed, verify the OS and the previous hop result, and run only the next generated command. The OS upgrade runner operates under systemd after handoff; reconnecting or attaching is for monitoring, not restarting an active upgrade.
+
+```bash
+tail -f /var/log/aella/offline_os_upgrade.log
+```
+
 ## Step 3 — Upgrade Ubuntu 16.04 → 18.04
 
 Use the **Step 2 / Xenial-to-Bionic command shown by Menu 7**. Copy the complete command block exactly as generated.
